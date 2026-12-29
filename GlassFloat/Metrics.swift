@@ -155,7 +155,8 @@ final class Metrics {
 
         // 内存
         var vm = vm_statistics64()
-        var count = mach_msg_type_number_t(HOST_VM_INFO64_COUNT)
+        var count = mach_msg_type_number_t(
+            MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
         let total = ProcessInfo.processInfo.physicalMemory
         let kr = withUnsafeMutablePointer(to: &vm) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
@@ -204,7 +205,7 @@ final class Metrics {
                 if tot > 0 { cpuPercent = busy / tot * 100 }
             }
             if let prev = prevCpu {
-                vm_deallocate(mach_task_self_, vm_address_t(bitPattern: prev),
+                vm_deallocate(mach_task_self_, unsafeBitCast(prev, to: vm_address_t.self),
                               vm_size_t(MemoryLayout<processor_cpu_load_info_data_t>.size
                                         * Int(prevCpuCount)))
             }
@@ -242,7 +243,7 @@ final class Metrics {
         if task_threads(mach_task_self_, &threads, &n) == KERN_SUCCESS, let threads {
             threadCount = Int(n)
             for i in 0..<Int(n) { mach_port_deallocate(mach_task_self_, threads[i]) }
-            vm_deallocate(mach_task_self_, vm_address_t(bitPattern: threads),
+            vm_deallocate(mach_task_self_, unsafeBitCast(threads, to: vm_address_t.self),
                           vm_size_t(MemoryLayout<thread_t>.size * Int(n)))
         }
     }
@@ -262,7 +263,9 @@ final class Metrics {
         let getDesc = unsafeBitCast(s3, to: GetDesc.self)
         guard let blob = copyInfo(), let list = copyList(blob),
               CFArrayGetCount(list) > 0,
-              let desc = getDesc(blob, CFArrayGetValueAtIndex(list, 0)) else { return nil }
+              let rawSource = CFArrayGetValueAtIndex(list, 0) else { return nil }
+        let source = Unmanaged<CFTypeRef>.fromOpaque(rawSource).takeUnretainedValue()
+        guard let desc = getDesc(blob, source) else { return nil }
         let dict = desc as NSDictionary
         guard let t = dict["Temperature"] as? NSNumber else { return nil }
         var v = t.doubleValue

@@ -124,9 +124,19 @@ final class FloatViewController: AVPictureInPictureVideoCallViewController {
 
     private func applyOpacity() {
         let o = Settings.glassOpacity
+        // 透明化：滑杆直接控制毛玻璃层 alpha，0 时彻底隐藏毛玻璃，
+        // 只剩文字浮在系统画中画容器上（容器底色由系统决定，App 改不了）。
         blurView.alpha = CGFloat(o)
-        cardView.layer.borderColor = UIColor(white: 1, alpha: 0.15 + 0.45 * o).cgColor
-        divider.alpha = CGFloat(0.3 + 0.7 * o)
+        blurView.isHidden = o <= 0.01
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        cardView.backgroundColor = .clear
+        cardView.isOpaque = false
+        cardContent.backgroundColor = .clear
+        cardContent.isOpaque = false
+        cardView.layer.borderColor = UIColor(white: 1, alpha: 0.45 * o).cgColor
+        divider.alpha = CGFloat(o)
+        divider.isHidden = o <= 0.01
     }
 
     func rebuildRows() {
@@ -360,7 +370,7 @@ final class SettingsViewController: UIViewController {
 
 // MARK: - 主界面
 
-final class ViewController: UIViewController, AVPictureInPictureControllerDelegate {
+final class ViewController: UIViewController, AVPictureInPictureControllerDelegate, UIGestureRecognizerDelegate {
     private let metrics = Metrics()
     private var displayLink: CADisplayLink?
     private var lastFrameTime: TimeInterval = 0
@@ -384,14 +394,19 @@ final class ViewController: UIViewController, AVPictureInPictureControllerDelega
     private var audioEngine: AVAudioEngine?
     private var activity: Activity<GlassFloatAttributes>?
     private var lastActivityUpdate: TimeInterval = 0
+    private var pipActive = false
+    private var pipStopping = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
         buildUI()
         setupPiP()
-        // 双击主界面任意处（预览区/仪表盘）上岛/下岛
-        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(toggleIsland))
+        // 双击上岛/下岛：手势挂在根视图并允许与 ScrollView/按钮同时识别，
+        // 不吞触摸，避免被滚动视图和按钮吃掉（2.0 双击无反应的原因）。
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(doubleTapped))
         doubleTap.numberOfTapsRequired = 2
+        doubleTap.cancelsTouchesInView = false
+        doubleTap.delegate = self
         view.addGestureRecognizer(doubleTap)
         NotificationCenter.default.addObserver(
             self, selector: #selector(settingsChanged),
@@ -452,6 +467,16 @@ final class ViewController: UIViewController, AVPictureInPictureControllerDelega
 
     // MARK: 灵动岛实时活动
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    @objc private func doubleTapped() {
+        statusLabel.text = "检测到双击，正在处理上岛…"
+        toggleIsland()
+    }
+
     @objc func toggleIsland() {
         if activity != nil {
             endIsland()
@@ -468,8 +493,16 @@ final class ViewController: UIViewController, AVPictureInPictureControllerDelega
     }
 
     private func startIsland() {
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
-            statusLabel.text = "实时活动被系统关闭：去 设置 → 液态悬浮窗 → 实时活动 打开后再双击上岛。"
+        let enabled = ActivityAuthorizationInfo().areActivitiesEnabled
+        guard enabled else {
+            statusLabel.text = "上岛失败：系统实时活动开关是关的（areActivitiesEnabled=false）。去 设置 → 液态悬浮窗 → 实时活动 打开；若设置里没有这一项，说明侧载签名把扩展弄丢了，截图反馈。"
+            return
+        }
+        // 已有活动（比如上次没结束）直接接管，避免重复 request 报错
+        if let existing = Activity<GlassFloatAttributes>.activities.first {
+            activity = existing
+            islandButton.setTitle("下岛（结束灵动岛）", for: .normal)
+            statusLabel.text = "已上岛（接管已有实时活动）：左边帧率、右边流量。"
             return
         }
         do {
@@ -478,9 +511,10 @@ final class ViewController: UIViewController, AVPictureInPictureControllerDelega
                 content: .init(state: islandState(), staleDate: nil),
                 pushType: nil)
             islandButton.setTitle("下岛（结束灵动岛）", for: .normal)
-            statusLabel.text = "已上岛：灵动岛左边帧率、右边流量，锁屏也有。再双击或点按钮下岛。岛上刷新受系统限流，可能不是每秒跳。"
+            statusLabel.text = "已上岛：灵动岛左边帧率、右边流量，锁屏也有。再双击或点按钮下岛。岛上刷新受系统限流，可能不是每秒跳。若岛上没出现，截图本页反馈。"
         } catch {
-            statusLabel.text = "上岛失败：\(error.localizedDescription)"
+            let e = error as NSError
+            statusLabel.text = "上岛失败：\(e.domain) 代码\(e.code) \(e.localizedDescription)。截图本页反馈。"
         }
     }
 
@@ -716,16 +750,41 @@ final class ViewController: UIViewController, AVPictureInPictureControllerDelega
     }
 
     @objc private func togglePiP() {
-        if pipController?.isPictureInPictureActive == true {
+        if pipActive || pipController?.isPictureInPictureActive == true {
+            // 关闭：先关自动浮起（否则 stop 后切后台又被自动拉起，像关不掉），
+            // 再 stop；didStop 回调里彻底销毁 controller 并重建一个干净的。
+            pipStopping = true
+            pipController?.canStartPictureInPictureAutomaticallyFromInline = false
             pipController?.stopPictureInPicture()
+            statusLabel.text = "正在关闭悬浮窗…"
+            // 兜底：3 秒还没收到 didStop 就强制销毁重建
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, self.pipStopping else { return }
+                self.teardownPiP()
+            }
         } else {
+            if pipController == nil { setupPiP() }
+            pipController?.canStartPictureInPictureAutomaticallyFromInline = true
             floatVC.update(metrics: metrics, formatter: fmt)
             pipController?.startPictureInPicture()
         }
     }
 
+    private func teardownPiP() {
+        pipStopping = false
+        pipActive = false
+        pipController?.delegate = nil
+        pipController = nil
+        audioEngine?.stop()
+        audioEngine = nil
+        pipButton.setTitle("开启悬浮窗（画中画）", for: .normal)
+        statusLabel.text = "悬浮窗已关闭。"
+        setupPiP()  // 重建干净的 controller，下次开启不受旧状态影响
+    }
+
     func pictureInPictureControllerWillStartPictureInPicture(
         _ controller: AVPictureInPictureController) {
+        pipActive = true
         pipButton.setTitle("关闭悬浮窗", for: .normal)
         statusLabel.text = "悬浮窗已开启，切到桌面或任意 App 即可看到，可拖动贴边。"
     }
@@ -735,14 +794,28 @@ final class ViewController: UIViewController, AVPictureInPictureControllerDelega
         statusLabel.text = "悬浮窗已浮起。若小窗仍是黑色，请截图本页状态提示反馈。"
     }
 
+    func pictureInPictureControllerWillStopPictureInPicture(
+        _ controller: AVPictureInPictureController) {
+        pipActive = false
+        pipButton.setTitle("开启悬浮窗（画中画）", for: .normal)
+    }
+
     func pictureInPictureControllerDidStopPictureInPicture(
         _ controller: AVPictureInPictureController) {
-        pipButton.setTitle("开启悬浮窗（画中画）", for: .normal)
+        if pipStopping {
+            teardownPiP()
+        } else {
+            pipActive = false
+            pipButton.setTitle("开启悬浮窗（画中画）", for: .normal)
+            statusLabel.text = "悬浮窗已关闭。"
+        }
     }
 
     func pictureInPictureController(
         _ controller: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error) {
+        pipActive = false
+        pipButton.setTitle("开启悬浮窗（画中画）", for: .normal)
         statusLabel.text = "悬浮窗启动失败：\(error.localizedDescription)"
     }
 }

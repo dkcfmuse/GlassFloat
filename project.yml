@@ -1,0 +1,42 @@
+name: GlassFloat
+options:
+  bundleIdPrefix: com.muse
+  deploymentTarget:
+    iOS: "16.2"
+settings:
+  base:
+    MARKETING_VERSION: "2.0"
+    CURRENT_PROJECT_VERSION: "5"
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+targets:
+  GlassFloat:
+    type: application
+    platform: iOS
+    sources:
+      - GlassFloat
+      - Shared
+    info:
+      path: GlassFloat/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.muse.glassfloat
+        INFOPLIST_FILE: GlassFloat/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+    dependencies:
+      - target: GlassFloatWidget
+        embed: true
+  GlassFloatWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - GlassFloatWidget
+      - Shared
+    info:
+      path: GlassFloatWidget/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.muse.glassfloat.widget
+        INFOPLIST_FILE: GlassFloatWidget/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
